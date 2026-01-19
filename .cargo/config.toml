@@ -1,0 +1,14 @@
+# Cargo configuration for WASM builds
+
+[target.wasm32-unknown-unknown]
+# Use the rust-lld linker for faster WASM builds
+rustflags = ["-C", "link-arg=-s"]
+
+[build]
+# Default target for development (native)
+# Uncomment the next line to default to WASM builds
+# target = "wasm32-unknown-unknown"
+
+[profile.release.package."*"]
+# Optimize all dependencies in release mode
+opt-level = 2
