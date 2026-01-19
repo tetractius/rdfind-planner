@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <meta name="description" content="A web-based tool to manage rdfind duplicate files and generate removal scripts">
+    <meta name="theme-color" content="#1a1a2e">
+    <title>Rdfind Duplicate Planner</title>
+    
+    <!-- Clipboard workaround - MUST be before WASM loads -->
+    <script>
+        // Workaround for eframe/wasm-bindgen clipboard issues
+        // 
+        // Problem: eframe uses navigator.clipboard.writeText() which returns a Promise.
+        // wasm-bindgen-futures awaits this Promise with a Rust closure, causing errors.
+        //
+        // Solution: 
+        // 1. Do the copy SYNCHRONOUSLY (required for user activation context)
+        // 2. Block clipboard events from propagating back to WASM during the copy
+        // 3. Return an already-resolved Promise
+        (function() {
+            var copyInProgress = false;
+            
+            // Block clipboard events during our copy operation
+            function blockEvent(e) {
+                if (copyInProgress) {
+                    e.stopImmediatePropagation();
+                }
+            }
+            
+            // Install event blockers before any other handlers
+            ['copy', 'cut', 'paste', 'focus', 'blur', 'select', 'selectionchange'].forEach(function(evt) {
+                document.addEventListener(evt, blockEvent, true);
+            });
+            
+            // Synchronous copy that blocks events
+            function syncCopy(text) {
+                copyInProgress = true;
+                var success = false;
+                
+                try {
+                    var textarea = document.createElement('textarea');
+                    textarea.value = text;
+                    // Position off-screen but still in viewport (some browsers need this)
+                    textarea.style.cssText = 'position:fixed;top:0;left:0;width:2em;height:2em;padding:0;border:none;outline:none;box-shadow:none;background:transparent;opacity:0.01;';
+                    // Block events on the textarea itself
+                    textarea.addEventListener('copy', function(e) { e.stopPropagation(); }, true);
+                    textarea.addEventListener('focus', function(e) { e.stopPropagation(); }, true);
+                    textarea.addEventListener('select', function(e) { e.stopPropagation(); }, true);
+                    
+                    document.body.appendChild(textarea);
+                    textarea.focus();
+                    textarea.select();
+                    
+                    // Try execCommand
+                    success = document.execCommand('copy');
+                    
+                    document.body.removeChild(textarea);
+                } catch (e) {
+                    console.warn('Clipboard copy failed:', e);
+                } finally {
+                    copyInProgress = false;
+                }
+                
+                return success;
+            }
+            
+            // Safe clipboard implementation
+            var safeClipboard = {
+                writeText: function(text) {
+                    // Copy synchronously - must be in user activation context
+                    var success = syncCopy(text);
+                    console.log('Clipboard writeText:', success ? 'success' : 'failed');
+                    // Return already-resolved Promise
+                    return Promise.resolve();
+                },
+                readText: function() {
+                    return Promise.resolve('');
+                },
+                read: function() {
+                    return Promise.resolve([]);
+                },
+                write: function(data) {
+                    return Promise.resolve();
+                }
+            };
+            
+            // Install the safe clipboard
+            try {
+                Object.defineProperty(navigator, 'clipboard', {
+                    value: safeClipboard,
+                    writable: true,
+                    configurable: true
+                });
+                console.log('Safe clipboard installed');
+            } catch (e) {
+                console.warn('Could not install safe clipboard:', e);
+            }
+        })();
+    </script>
+    
+    <!-- Trunk will inject the WASM bindings here -->
+    <link data-trunk rel="rust" href="Cargo.toml" data-wasm-opt="2" />
+    
+    <style>
+        :root {
+            --bg-primary: #0f0f1a;
+            --bg-secondary: #1a1a2e;
+            --accent: #4ecca3;
+            --text-primary: #eaeaea;
+            --text-secondary: #a0a0a0;
+        }
+        
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        html, body {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: var(--bg-primary);
+            font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+        }
+        
+        body {
+            display: flex;
+            flex-direction: column;
+        }
+        
+        #loading {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            background: linear-gradient(135deg, var(--bg-primary) 0%, var(--bg-secondary) 100%);
+            z-index: 1000;
+            transition: opacity 0.5s ease-out;
+        }
+        
+        #loading.hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+        
+        .loader {
+            width: 60px;
+            height: 60px;
+            border: 4px solid var(--bg-secondary);
+            border-top: 4px solid var(--accent);
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            margin-bottom: 20px;
+        }
+        
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        
+        #loading h1 {
+            color: var(--text-primary);
+            font-size: 1.8rem;
+            font-weight: 500;
+            margin-bottom: 10px;
+        }
+        
+        #loading p {
+            color: var(--text-secondary);
+            font-size: 1rem;
+        }
+        
+        #loading .progress-bar {
+            width: 200px;
+            height: 4px;
+            background: var(--bg-secondary);
+            border-radius: 2px;
+            margin-top: 20px;
+            overflow: hidden;
+        }
+        
+        #loading .progress-bar::after {
+            content: '';
+            display: block;
+            width: 40%;
+            height: 100%;
+            background: var(--accent);
+            animation: progress 1.5s ease-in-out infinite;
+        }
+        
+        @keyframes progress {
+            0% { transform: translateX(-100%); }
+            50% { transform: translateX(150%); }
+            100% { transform: translateX(400%); }
+        }
+        
+        #egui_canvas {
+            width: 100%;
+            height: 100%;
+            flex: 1;
+            outline: none;
+        }
+        
+        /* Drop zone indicator */
+        .drop-zone-active {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(78, 204, 163, 0.1);
+            border: 3px dashed var(--accent);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            z-index: 999;
+            pointer-events: none;
+            opacity: 0;
+            transition: opacity 0.2s;
+        }
+        
+        .drop-zone-active.visible {
+            opacity: 1;
+        }
+        
+        .drop-zone-active span {
+            background: var(--bg-secondary);
+            color: var(--accent);
+            padding: 20px 40px;
+            border-radius: 10px;
+            font-size: 1.2rem;
+            font-weight: 500;
+        }
+    </style>
+</head>
+<body>
+    <!-- Loading Screen -->
+    <div id="loading">
+        <div class="loader"></div>
+        <h1>🔍 Rdfind Duplicate Planner</h1>
+        <p>Loading application...</p>
+        <div class="progress-bar"></div>
+    </div>
+    
+    <!-- Drop Zone Indicator -->
+    <div class="drop-zone-active" id="drop-zone">
+        <span>📁 Drop rdfind output file here</span>
+    </div>
+    
+    <!-- Main Canvas -->
+    <canvas id="egui_canvas" tabindex="0"></canvas>
+    
+    <script>
+        // Handle drag and drop visual feedback
+        // Robust handling for macOS and all browsers
+        const dropZone = document.getElementById('drop-zone');
+        let isDragging = false;
+        let hideTimeout = null;
+        
+        function showDropZone() {
+            isDragging = true;
+            dropZone.classList.add('visible');
+            // Clear any pending hide timeout
+            if (hideTimeout) {
+                clearTimeout(hideTimeout);
+                hideTimeout = null;
+            }
+        }
+        
+        function hideDropZone() {
+            isDragging = false;
+            dropZone.classList.remove('visible');
+            if (hideTimeout) {
+                clearTimeout(hideTimeout);
+                hideTimeout = null;
+            }
+        }
+        
+        function scheduleHide() {
+            // Schedule a hide after a short delay
+            // This catches cases where events don't fire properly
+            if (hideTimeout) {
+                clearTimeout(hideTimeout);
+            }
+            hideTimeout = setTimeout(() => {
+                hideDropZone();
+            }, 100);
+        }
+        
+        // Use capture phase to ensure we get events before WASM
+        window.addEventListener('dragenter', (e) => {
+            e.preventDefault();
+            showDropZone();
+        }, true);
+        
+        window.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            // Keep showing while dragging over
+            if (!isDragging) {
+                showDropZone();
+            }
+            // Reset the hide timer on each dragover
+            if (hideTimeout) {
+                clearTimeout(hideTimeout);
+                hideTimeout = null;
+            }
+        }, true);
+        
+        window.addEventListener('dragleave', (e) => {
+            e.preventDefault();
+            // Only hide if leaving the window (target is document/html/body or coords are outside)
+            const rect = document.documentElement.getBoundingClientRect();
+            const x = e.clientX;
+            const y = e.clientY;
+            
+            // Check if cursor is outside the viewport
+            if (x <= 0 || y <= 0 || x >= rect.width || y >= rect.height) {
+                hideDropZone();
+            } else {
+                // Schedule a hide in case this is the final leave event
+                scheduleHide();
+            }
+        }, true);
+        
+        window.addEventListener('drop', (e) => {
+            // Don't prevent default here - let WASM handle the drop
+            hideDropZone();
+        }, true);
+        
+        window.addEventListener('dragend', (e) => {
+            hideDropZone();
+        }, true);
+        
+        // Fallback: hide when window loses focus during drag
+        window.addEventListener('blur', () => {
+            if (isDragging) {
+                hideDropZone();
+            }
+        });
+        
+        // Fallback: hide on any click (drag was cancelled)
+        window.addEventListener('mousedown', () => {
+            if (isDragging) {
+                hideDropZone();
+            }
+        });
+        
+        // Fallback: hide on Escape key
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && isDragging) {
+                hideDropZone();
+            }
+        });
+        
+        // Hide loading screen when WASM is ready
+        window.addEventListener('load', () => {
+            setTimeout(() => {
+                document.getElementById('loading').classList.add('hidden');
+            }, 500);
+        });
+    </script>
+</body>
+</html>

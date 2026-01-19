@@ -1,0 +1,27 @@
+# Trunk configuration for building WASM
+# https://trunkrs.dev/
+
+[build]
+# The target directory for build output
+target = "index.html"
+# Output directory for built files
+dist = "dist"
+
+[watch]
+# Files to watch for changes
+watch = ["src", "index.html", "Cargo.toml"]
+# Files to ignore (use patterns that don't require existing paths)
+ignore = []
+
+[serve]
+# Addresses to serve on (new format)
+addresses = ["0.0.0.0"]
+# Port to serve on
+port = 8080
+# Open browser automatically
+open = false
+
+[[hooks]]
+stage = "build"
+command = "sh"
+command_arguments = ["-c", "echo 'Building Rdfind Planner...'"]
